@@ -19,7 +19,7 @@ index 928fcd3..745a934 100644
  
  // Hides the external display's idle screen while the game is on it.
 diff --git a/src/xenia/ui/ios/app/ios_external_display.mm b/src/xenia/ui/ios/app/ios_external_display.mm
-index fec9444..1bf6900 100644
+index fec9444..53176ba 100644
 --- a/src/xenia/ui/ios/app/ios_external_display.mm
 +++ b/src/xenia/ui/ios/app/ios_external_display.mm
 @@ -25,6 +25,9 @@ NSNotificationName const XeniaExternalDisplayHostDidChangeNotification =
@@ -32,7 +32,20 @@ index fec9444..1bf6900 100644
  // Owned by the scene's window; cleared when the scene disconnects.
  XeniaExternalDisplayViewController* g_external_display_view_controller = nil;
  
-@@ -142,7 +145,7 @@ void PostHostDidChange() {
+@@ -135,6 +138,12 @@ void PostHostDidChange() {
+     return;
+   }
+   UIWindowScene* window_scene = (UIWindowScene*)scene;
++  // Use the whole panel: by default UIKit can shrink the picture to allow for a
++  // TV's overscan, which leaves black borders on all four sides.
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++  window_scene.screen.overscanCompensation = UIScreenOverscanCompensationNone;
++#pragma clang diagnostic pop
+   UIWindow* window = [[[UIWindow alloc] initWithWindowScene:window_scene] autorelease];
+   XeniaExternalDisplayViewController* root =
+       [[[XeniaExternalDisplayViewController alloc] init] autorelease];
+@@ -142,7 +151,7 @@ void PostHostDidChange() {
    // A TV is usually in a dim room and shows the dark game; keep its screen dark
    // whatever the device's appearance.
    window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
@@ -41,7 +54,7 @@ index fec9444..1bf6900 100644
    self.window = window;
    g_external_display_view_controller = root;
  
-@@ -184,16 +187,33 @@ NSObject* XeniaExternalDisplayRegisterSceneAccessory(UIViewController* view_cont
+@@ -184,16 +193,33 @@ NSObject* XeniaExternalDisplayRegisterSceneAccessory(UIViewController* view_cont
          registerSceneAccessory:[UISceneAccessory
                                     externalNonInteractiveSceneAccessoryWithConfiguration:
                                         configuration]];
