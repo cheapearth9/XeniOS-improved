@@ -1,0 +1,173 @@
+diff --git a/src/xenia/ui/ios/app/ios_external_display.h b/src/xenia/ui/ios/app/ios_external_display.h
+index 928fcd3..745a934 100644
+--- a/src/xenia/ui/ios/app/ios_external_display.h
++++ b/src/xenia/ui/ios/app/ios_external_display.h
+@@ -39,8 +39,14 @@ extern NSNotificationName const XeniaExternalDisplayHostDidChangeNotification;
+ NSObject* XeniaExternalDisplayRegisterSceneAccessory(UIViewController* view_controller)
+     NS_RETURNS_RETAINED;
+ 
++// The "AirPlay / External Display" switch on the Display page. On by default.
++// Off leaves the game on the device and hides the external display window.
++BOOL XeniaExternalDisplayEnabled(void);
++void XeniaExternalDisplaySetEnabled(BOOL enabled,
++                                    NSObject* accessory_registration);
++
+ // The external display's full-screen view that hosts the game, or nil when no
+-// external display scene is connected.
++// external display scene is connected or the switch is off.
+ UIView* XeniaExternalDisplayHostView(void);
+ 
+ // Hides the external display's idle screen while the game is on it.
+diff --git a/src/xenia/ui/ios/app/ios_external_display.mm b/src/xenia/ui/ios/app/ios_external_display.mm
+index fec9444..1bf6900 100644
+--- a/src/xenia/ui/ios/app/ios_external_display.mm
++++ b/src/xenia/ui/ios/app/ios_external_display.mm
+@@ -25,6 +25,9 @@ NSNotificationName const XeniaExternalDisplayHostDidChangeNotification =
+ @end
+ 
+ namespace {
++// Stored as "off" so that an unset key means on.
++NSString* const kExternalDisplayOffKey = @"XeniaIOSExternalDisplayOff";
++
+ // Owned by the scene's window; cleared when the scene disconnects.
+ XeniaExternalDisplayViewController* g_external_display_view_controller = nil;
+ 
+@@ -142,7 +145,7 @@ void PostHostDidChange() {
+   // A TV is usually in a dim room and shows the dark game; keep its screen dark
+   // whatever the device's appearance.
+   window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+-  window.hidden = NO;
++  window.hidden = !XeniaExternalDisplayEnabled();
+   self.window = window;
+   g_external_display_view_controller = root;
+ 
+@@ -184,16 +187,33 @@ NSObject* XeniaExternalDisplayRegisterSceneAccessory(UIViewController* view_cont
+         registerSceneAccessory:[UISceneAccessory
+                                    externalNonInteractiveSceneAccessoryWithConfiguration:
+                                        configuration]];
+-    registration.enabled = YES;
++    registration.enabled = XeniaExternalDisplayEnabled();
+     return [registration retain];
+   }
+ #endif
+   return nil;
+ }
+ 
++BOOL XeniaExternalDisplayEnabled(void) {
++  return ![[NSUserDefaults standardUserDefaults] boolForKey:kExternalDisplayOffKey];
++}
++
++void XeniaExternalDisplaySetEnabled(BOOL enabled,
++                                    NSObject* accessory_registration) {
++  [[NSUserDefaults standardUserDefaults] setBool:!enabled
++                                          forKey:kExternalDisplayOffKey];
++  g_external_display_view_controller.view.window.hidden = !enabled;
++#if !XE_PLATFORM_MACCATALYST
++  if (@available(iOS 27.0, *)) {
++    ((UISceneAccessoryRegistration*)accessory_registration).enabled = enabled;
++  }
++#endif
++  PostHostDidChange();
++}
++
+ UIView* XeniaExternalDisplayHostView(void) {
+   XeniaExternalDisplayViewController* controller = g_external_display_view_controller;
+-  if (!controller) {
++  if (!controller || !XeniaExternalDisplayEnabled()) {
+     return nil;
+   }
+   [controller loadViewIfNeeded];
+diff --git a/src/xenia/ui/ios/app/ios_frame_rate_counter.mm b/src/xenia/ui/ios/app/ios_frame_rate_counter.mm
+index 02bdacd..d986aa5 100644
+--- a/src/xenia/ui/ios/app/ios_frame_rate_counter.mm
++++ b/src/xenia/ui/ios/app/ios_frame_rate_counter.mm
+@@ -471,7 +471,16 @@ NSArray<NSValue*>* XeniaFrameRateCounterControlFrames(UIView* controls, UIView*
+   if (!host || !picture) {
+     return;
+   }
+-  if (_view.superview != host) {
++  // With the picture on another screen (AirPlay), the counter stays on the device.
++  UIView* controls = self.controls;
++  const BOOL elsewhere =
++      controls.window && picture.window.windowScene.screen != controls.window.windowScene.screen;
++  if (elsewhere) {
++    host = controls.superview;
++    if (_view.superview != host) {
++      [host insertSubview:_view belowSubview:controls];
++    }
++  } else if (_view.superview != host) {
+     [host insertSubview:_view aboveSubview:picture];
+   } else if ([host.subviews indexOfObject:_view] < [host.subviews indexOfObject:picture]) {
+     [host insertSubview:_view aboveSubview:picture];
+@@ -479,7 +488,7 @@ NSArray<NSValue*>* XeniaFrameRateCounterControlFrames(UIView* controls, UIView*
+   XeniaFrameRatePlacementInput input;
+   input.bounds = host.bounds;
+   input.safe = host.safeAreaInsets;
+-  input.picture = [picture convertRect:picture.bounds toView:host];
++  input.picture = elsewhere ? CGRectZero : [picture convertRect:picture.bounds toView:host];
+   input.keep_clear = XeniaFrameRateCounterControlFrames(self.controls, host);
+   input.hud = xe::ui::Presenter::GetFrameRateOverlayHud();
+   input.corner = XeniaFrameRateCorner(xe::ui::Presenter::GetFrameRateOverlayCorner());
+diff --git a/src/xenia/ui/ios/app/ios_main_view_controller.mm b/src/xenia/ui/ios/app/ios_main_view_controller.mm
+index bbe6377..9203167 100644
+--- a/src/xenia/ui/ios/app/ios_main_view_controller.mm
++++ b/src/xenia/ui/ios/app/ios_main_view_controller.mm
+@@ -2854,6 +2854,18 @@ static bool XeJITUsable() {
+ 
+   [rows
+       addObject:[XeniaIOSDisplayRow headingWithTitle:NSLocalizedString(@"More", @"Display page")]];
++  [rows addObject:[XeniaIOSDisplayRow
++                      switchWithTitle:NSLocalizedString(@"AirPlay / External Display",
++                                                        @"Display page row")
++                               symbol:@"airplayvideo"
++                             subtitle:nil
++                                   on:XeniaExternalDisplayEnabled()
++                              enabled:YES
++                              handler:^(BOOL on) {
++                                XeniaExternalDisplaySetEnabled(
++                                    on, unsafe_self->external_display_accessory_registration_);
++                                refresh();
++                              }]];
+   const BOOL letterbox_available = mode != XeniaIOSWindowScalingModeStretch;
+   [rows addObject:[XeniaIOSDisplayRow
+                       switchWithTitle:NSLocalizedString(@"Letterbox", @"Display page row")
+@@ -7413,6 +7425,8 @@ static constexpr NSUInteger kXeniaIOSTouchLayoutURLMaxLength = 2048;
+     [self updateExternalDisplayStatusView];
+   }
+   [self applyMetalViewLayout];
++  [self.touchControlsOverlay applyTouchGlassMode];
++  [self.frameRateCounter setNeedsPlacement];
+   if (self.appContext) {
+     self.appContext->NotifyLayoutChanged();
+   }
+diff --git a/src/xenia/ui/ios/touch/touch_controls_overlay_ios.h b/src/xenia/ui/ios/touch/touch_controls_overlay_ios.h
+index f518065..6a9605d 100644
+--- a/src/xenia/ui/ios/touch/touch_controls_overlay_ios.h
++++ b/src/xenia/ui/ios/touch/touch_controls_overlay_ios.h
+@@ -32,6 +32,8 @@ extern NSNotificationName const XeniaTouchGlassDidChangeNotification;
+ @property(nonatomic, copy) void (^pauseHandler)(void);
+ // The view showing the game's picture: the glass drawn into it is placed in its points.
+ @property(nonatomic, assign) UIView* glassTargetView;
++// Call after glassTargetView moves to another screen.
++- (void)applyTouchGlassMode;
+ // A control's glass moved, faded or changed (from its shell view).
+ - (void)touchGlassChanged;
+ @property(nonatomic, copy) void (^doneEditingHandler)(void);
+diff --git a/src/xenia/ui/ios/touch/touch_controls_overlay_ios.mm b/src/xenia/ui/ios/touch/touch_controls_overlay_ios.mm
+index 861f811..dbd9849 100644
+--- a/src/xenia/ui/ios/touch/touch_controls_overlay_ios.mm
++++ b/src/xenia/ui/ios/touch/touch_controls_overlay_ios.mm
+@@ -5369,8 +5369,11 @@ NSNotificationName const XeniaTouchGlassDidChangeNotification =
+ // none in the editor (it moves them every frame) or on the controls' own ground below an upright
+ // picture (the ground is drawn over the game view).
+ - (void)applyTouchGlassMode {
+-  const BOOL drawn =
+-      cvars::ios_touch_live_glass && cvars::ios_touch_glass_drawn && !editing_controls_enabled_;
++  // Never into a picture on another screen (AirPlay): the buttons stay on the device.
++  UIScreen* picture_screen = self.glassTargetView.window.windowScene.screen;
++  const BOOL elsewhere = picture_screen && picture_screen != self.window.windowScene.screen;
++  const BOOL drawn = cvars::ios_touch_live_glass && cvars::ios_touch_glass_drawn &&
++                     !editing_controls_enabled_ && !elsewhere;
+   const BOOL ground = !deck_ground_.hidden;
+   const CGFloat ground_top = CGRectGetMaxY(_pictureFrame);
+   for (XeniaTouchControlShellView* view in control_views_) {

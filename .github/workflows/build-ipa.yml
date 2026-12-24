@@ -1,0 +1,71 @@
+name: Build XeniOS IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [airplay-clean-tv.patch, .github/workflows/build-ipa.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patches
+
+      - name: Get XeniOS and apply the patch
+        run: |
+          git clone --branch release-v2.4.7-build-12582 --depth 1 https://github.com/xenios-jp/XeniOS xenios
+          cd xenios
+          git apply "$GITHUB_WORKSPACE/patches/airplay-clean-tv.patch"
+
+      - name: Tools
+        run: |
+          sudo xcodebuild -downloadComponent MetalToolchain
+          command -v ninja || brew install ninja
+
+      - name: Dependencies
+        working-directory: xenios
+        run: |
+          modules=()
+          while read -r path; do
+            case "$path" in third_party/DirectXShaderCompiler|third_party/mesa) continue ;; esac
+            modules+=("$path")
+          done < <(git config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2-)
+          git submodule update --init --depth=1 -j4 -- "${modules[@]}"
+          git submodule update --init --recursive --depth=1 -j4 -- third_party/wxWidgets
+          ./xenia-build.py slang
+          ./xenia-build.py fetchdata
+
+      - name: Build shader compiler
+        working-directory: xenios
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --target xenia-shader-cc
+          tool="$(find "$PWD/build-host" -type f -name xenia-shader-cc -perm -u+x -print -quit)"
+          test -n "$tool"
+          echo "XENIA_SHADER_CC=$tool" >> "$GITHUB_ENV"
+
+      - name: Build IPA
+        working-directory: xenios
+        run: |
+          cmake -S . -B build-ios -G "Ninja Multi-Config" \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_CONFIGURATION_TYPES=Release -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+            -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
+            -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC"
+          XENIOS_SKIP_SYMBOLS=1 ./tools/build_apple_release.sh --ios-build-dir build-ios --ios-bundle-id com.xenios.myairplay --out "$GITHUB_WORKSPACE/out"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" out/*.ipa \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "XeniOS 2.4.7 AirPlay build $GITHUB_RUN_NUMBER" \
+            --notes "Unofficial build of XeniOS 2.4.7 with airplay-clean-tv.patch."
